@@ -213,6 +213,8 @@ main{padding:12px 12px 0;max-width:620px;margin:0 auto}
     <h3>خيارات</h3>
     <button class="it" id="mStartGps">تغيير نقطة البداية لموقعي الحالي</button>
     <button class="it" id="mClearDone">مسح الأوردرات المتسلّمة</button>
+    <button class="it" id="mExport">📤 صدّر الأوردرات (نسخ أو مشاركة)</button>
+    <button class="it" id="mImport">📥 استرجع من نسخة</button>
     <button class="it" id="mClearAll" style="color:#fca5a5">مسح كل الأوردرات (بداية يوم جديد)</button>
     <button class="it" id="mClose">إغلاق</button>
   </div>
@@ -285,6 +287,24 @@ function load() {
   } catch (e) {}
 }
 
+/* ============ caches (geocode + routes) ============ */
+const GEO_KEY = 'mandoob.geo.v1';
+const ROUTE_KEY = 'mandoob.routes.v1';
+let geoCache = {}, routeCache = {};
+
+function loadCaches() {
+  try { geoCache = JSON.parse(localStorage.getItem(GEO_KEY) || '{}') || {}; } catch (e) { geoCache = {}; }
+  try { routeCache = JSON.parse(localStorage.getItem(ROUTE_KEY) || '{}') || {}; } catch (e) { routeCache = {}; }
+}
+function saveGeoCache() {
+  try { localStorage.setItem(GEO_KEY, JSON.stringify(geoCache)); } catch (e) {}
+}
+function saveRouteCache() {
+  const keys = Object.keys(routeCache);
+  if (keys.length > 40) keys.slice(0, keys.length - 40).forEach((k) => { delete routeCache[k]; });
+  try { localStorage.setItem(ROUTE_KEY, JSON.stringify(routeCache)); } catch (e) {}
+}
+
 /* ============ location parsing ============ */
 function parseLatLng(text) {
   if (!text) return null;
@@ -318,6 +338,8 @@ function shortLabel(text) {
 /* ============ geocoding (Photon / OSM) ============ */
 async function geocode(q, bias) {
   const b = bias || state.start || MEDINA;
+  const ck = String(q || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  if (ck && geoCache[ck]) return geoCache[ck];
   const out = [];
   try {
     const url = `${PHOTON}?q=${encodeURIComponent(q)}&limit=6&lang=default&lat=${b.lat}&lon=${b.lng}`;
@@ -348,11 +370,13 @@ async function geocode(q, bias) {
     } catch (e) {}
   }
   const seen = new Set();
-  return out.filter((x) => {
+  const res = out.filter((x) => {
     const k = x.label + '|' + x.lat.toFixed(3) + '|' + x.lng.toFixed(3);
     if (seen.has(k)) return false;
     seen.add(k); return true;
   }).slice(0, 6);
+  if (ck && res.length) { geoCache[ck] = res; saveGeoCache(); }
+  return res;
 }
 
 /* ============ routing ============ */
@@ -458,6 +482,25 @@ function scheduleCompute() {
   clearTimeout(computeTimer);
   computeTimer = setTimeout(() => computeRoute(), 450);
 }
+function routeKey(pts) {
+  const a = pts[0];
+  const rest = pts.slice(1).map((p) => `${p.lat.toFixed(4)},${p.lng.toFixed(4)}`).sort().join(';');
+  return `${a.lat.toFixed(4)},${a.lng.toFixed(4)}|${rest}`;
+}
+
+function approxRoute(pts) {
+  const m = haversineMatrix(pts);
+  const ordered = optimize(m, pts.length).map((i) => pts[i]);
+  const route = { ids: ordered.filter((p) => p.kind === 'stop').map((p) => p.id), legs: [], totalDist: 0, totalDur: 0, geom: ordered.map((p) => [p.lat, p.lng]), approx: true };
+  for (let i = 0; i < ordered.length - 1; i++) {
+    const dist = haversine(ordered[i], ordered[i + 1]) * 1.32;
+    const dur = (dist / 1000 / 38) * 3600;
+    route.legs.push({ dist, dur });
+    route.totalDist += dist; route.totalDur += dur;
+  }
+  return route;
+}
+
 async function computeRoute() {
   const pts = pointsFor();
   const active = state.orders.filter((o) => !o.done);
@@ -466,40 +509,38 @@ async function computeRoute() {
     render();
     return;
   }
-  computing = true;
-  render();
-  try {
-    let m = null, approx = false;
-    try { m = await osrmMatrix(pts); } catch (e) { m = haversineMatrix(pts); approx = true; }
-    const order = optimize(m, pts.length);
-    const ordered = order.map((i) => pts[i]);
-    let route = { ids: ordered.filter((p) => p.kind === 'stop').map((p) => p.id), legs: [], totalDist: 0, totalDur: 0, geom: [], approx };
-    try {
-      const r = await osrmRoute(ordered);
-      route.geom = (r.geometry.coordinates || []).map((c) => [c[1], c[0]]);
-      route.legs = (r.legs || []).map((l) => ({ dist: l.distance, dur: l.duration }));
-      route.totalDist = r.distance;
-      route.totalDur = r.duration;
-    } catch (e) {
-      approx = true;
-      route.approx = true;
-      route.legs = [];
-      for (let i = 0; i < ordered.length - 1; i++) {
-        const dist = haversine(ordered[i], ordered[i + 1]) * 1.32;
-        route.legs.push({ dist, dur: (dist / 1000 / 38) * 3600 });
-        route.totalDist += dist; route.totalDur += (dist / 1000 / 38) * 3600;
-      }
-      route.geom = ordered.map((p) => [p.lat, p.lng]);
-    }
-    state.route = route;
-  } catch (e) {
-    state.route = null;
-    toast('مش عارف أحسب الطريق دلوقتي. اتأكد من النت.');
-  } finally {
+  const key = routeKey(pts);
+  if (routeCache[key]) {
+    state.route = routeCache[key];
     computing = false;
     render();
     if (state.view === 'map') drawMap();
+    return;
   }
+  computing = true;
+  render();
+  let route = null;
+  try {
+    const m = await osrmMatrix(pts);
+    const ordered = optimize(m, pts.length).map((i) => pts[i]);
+    const r = await osrmRoute(ordered);
+    route = {
+      ids: ordered.filter((p) => p.kind === 'stop').map((p) => p.id),
+      legs: (r.legs || []).map((l) => ({ dist: l.distance, dur: l.duration })),
+      totalDist: r.distance,
+      totalDur: r.duration,
+      geom: (r.geometry.coordinates || []).map((c) => [c[1], c[0]]),
+      approx: false
+    };
+  } catch (e) {
+    // any server trouble: keep a usable order instead of failing
+    route = approxRoute(pts);
+  }
+  state.route = route;
+  if (route && !route.approx) { routeCache[key] = route; saveRouteCache(); }
+  computing = false;
+  render();
+  if (state.view === 'map') drawMap();
 }
 
 /* ============ render ============ */
@@ -559,7 +600,7 @@ function renderBanner() {
   const b = $('#routeBanner');
   const r = state.route;
   if (r && r.approx) {
-    b.innerHTML = '<div class="banner">الترتيب محسوب على المسافة التقديرية (سيرفر الطريق مش رادّ). المسافات تقريبية.</div>';
+    b.innerHTML = '<div class="banner">الترتيب والمسافات تقديرية دلوقتي (سيرفر الطريق مش رادّ) — زرار الملاحة في كل محطة شغال عادي.</div>';
   } else b.innerHTML = '';
 }
 
@@ -757,13 +798,13 @@ $('#fAddr').addEventListener('input', () => {
     $('#addrStatus').innerHTML = '<div class="hint">بدور على العنوان…</div>';
     try {
       const list = await geocode(v);
-      if (!list.length) { $('#addrStatus').innerHTML = '<div class="warn">مالقيتش العنوان. الصق لوكيشن من جوجل ماب أضمن.</div>'; return; }
+      if (!list.length) { $('#addrStatus').innerHTML = '<div class="warn">مالقيتش العنوان ده. الصق لينك اللوكيشن من جوجل ماب أو جرّب اسم الحي.</div>'; return; }
       $('#addrStatus').innerHTML = '<div class="hint">اختار المكان الصح:</div>';
       $('#sugg').innerHTML = list.map((s, i) =>
         `<button type="button" data-i="${i}">📍 ${esc(s.label)}</button>`).join('');
       $('#sugg').dataset.list = JSON.stringify(list);
     } catch (e) {
-      $('#addrStatus').innerHTML = '<div class="warn">البحث مش شغال دلوقتي. الصق إحداثيات أو لينك.</div>';
+      $('#addrStatus').innerHTML = '<div class="warn">بحث العناوين مش متاح دلوقتي. الصق لينك اللوكيشن من جوجل ماب (أو إحداثيات) وأنا أكمّل عادي.</div>';
     }
   }, 700);
 });
@@ -903,6 +944,108 @@ document.addEventListener('click', (e) => {
   if (b.dataset.act === 'paste-start') pickerSheet('نقطة البداية', (p) => setStart(p.lat, p.lng, p.label));
 });
 
+/* ============ export / import ============ */
+function exportText() {
+  const stops = orderedStops();
+  const d = new Date();
+  const lines = [];
+  lines.push(`مندوب — ${stops.length} أوردر — ${d.toLocaleDateString('ar-EG')} ${d.toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' })}`);
+  if (state.start) lines.push(`البداية: ${state.start.label || 'لوكيشن'} (${fmt(state.start.lat, 5)}, ${fmt(state.start.lng, 5)})`);
+  if (state.route) lines.push(`الإجمالي: ${km(state.route.totalDist)} كم · ${mins(state.route.totalDur)} دقيقة${state.route.approx ? ' (تقديري)' : ''}`);
+  const cash = stops.filter((x) => x.o.pay === 'cash').reduce((t, x) => t + (Number(x.o.amount) || 0), 0);
+  if (cash) lines.push(`كاش للتحصيل: ${fmt(cash, 0)} ر.س`);
+  lines.push('');
+  stops.forEach(({ o }, i) => {
+    lines.push(`${i + 1}) ${o.num ? '#' + o.num + ' ' : ''}${o.name || ''}${o.phone ? ' — ' + o.phone : ''} — ${o.pay === 'cash' ? 'كاش ' + fmt(o.amount || 0, 0) + ' ر.س' : 'مدفوع'}`);
+    if (o.address) lines.push(`   ${o.address}`);
+    lines.push(`   https://maps.google.com/?q=${o.lat},${o.lng}`);
+    if (o.note) lines.push(`   ملاحظة: ${o.note}`);
+  });
+  const done = state.orders.filter((o) => o.done);
+  if (done.length) {
+    lines.push('');
+    lines.push(`اتسلّم (${done.length}):`);
+    done.forEach((o) => lines.push(`- ${o.num ? '#' + o.num + ' ' : ''}${o.name || ''}`));
+  }
+  lines.push('');
+  lines.push('--- نسخة للاسترجاع (لا تمسحها) ---');
+  lines.push(JSON.stringify({ v: 1, start: state.start, orders: state.orders, at: Date.now() }));
+  return lines.join('\n');
+}
+
+function showTextSheet(title, text) {
+  const div = document.createElement('div');
+  div.className = 'sheet on';
+  div.innerHTML = `<div class="inner">
+    <h3>${esc(title)}</h3>
+    <div class="field"><textarea id="txArea" style="min-height:180px;direction:ltr;text-align:left;font-size:12px"></textarea>
+    <div class="hint">اضغط جوّه الصندوق، اختار الكل (تحديد الكل) وانسخ.</div></div>
+    <button class="it" id="txCopy" style="background:var(--green);color:#05230f">انسخ</button>
+    <button class="it" id="txClose">إغلاق</button>
+  </div>`;
+  document.body.appendChild(div);
+  const ta = div.querySelector('#txArea');
+  ta.value = text;
+  ta.focus(); ta.select();
+  div.querySelector('#txClose').onclick = () => div.remove();
+  div.querySelector('#txCopy').onclick = async () => {
+    ta.focus(); ta.select();
+    let ok = false;
+    try { await navigator.clipboard.writeText(text); ok = true; } catch (e) {}
+    if (!ok) { try { ok = document.execCommand('copy'); } catch (e) {} }
+    toast(ok ? 'اتنسخ ✓' : 'حدد النص وانسخه يدوي');
+    if (ok) div.remove();
+  };
+}
+
+async function doExport() {
+  const text = exportText();
+  if (navigator.share) {
+    try { await navigator.share({ text }); return; }
+    catch (e) { if (e && e.name === 'AbortError') return; }
+  }
+  try {
+    await navigator.clipboard.writeText(text);
+    toast('اتنسخ ✓ الصقه في واتساب');
+    return;
+  } catch (e) {}
+  showTextSheet('انسخ النسخة دي', text);
+}
+
+function doImport() {
+  const div = document.createElement('div');
+  div.className = 'sheet on';
+  div.innerHTML = `<div class="inner">
+    <h3>استرجاع من نسخة</h3>
+    <div class="field"><label>الصق النص اللي صدّرته (كله أو جزء JSON بس)</label>
+      <textarea id="imTxt" style="min-height:140px;direction:ltr;text-align:left;font-size:12px"></textarea>
+      <div id="imStatus"></div></div>
+    <button class="it" id="imSave" style="background:var(--green);color:#05230f">استرجع</button>
+    <button class="it" id="imCancel">إلغاء</button>
+  </div>`;
+  document.body.appendChild(div);
+  div.querySelector('#imCancel').onclick = () => div.remove();
+  div.querySelector('#imSave').onclick = () => {
+    const raw = (div.querySelector('#imTxt').value || '').trim();
+    let data = null;
+    const m = raw.match(/\{[\s\S]*\}\s*$/);
+    try { data = JSON.parse(m ? m[0] : raw); } catch (e) { data = null; }
+    if (!data || !Array.isArray(data.orders)) {
+      div.querySelector('#imStatus').innerHTML = '<div class="warn">النص مش مفهوم. الصق النسخة كاملة.</div>';
+      return;
+    }
+    if (data.start) state.start = data.start;
+    state.orders = data.orders
+      .filter((o) => o && isFinite(o.lat) && isFinite(o.lng))
+      .map((o) => ({ ...o, id: o.id || uid(), done: !!o.done }));
+    save(); div.remove(); setView('route'); computeRoute();
+    toast(`اتسترجع ${state.orders.length} أوردر`);
+  };
+}
+
+$('#mExport').onclick = () => { $('#sheet').classList.remove('on'); doExport(); };
+$('#mImport').onclick = () => { $('#sheet').classList.remove('on'); doImport(); };
+
 /* ============ menu ============ */
 $('#btnMenu').onclick = () => $('#sheet').classList.add('on');
 $('#mClose').onclick = () => $('#sheet').classList.remove('on');
@@ -940,6 +1083,7 @@ function seedDemo() {
 
 /* ============ init ============ */
 load();
+loadCaches();
 const params = new URLSearchParams(location.search);
 if (params.get('demo') === '1') { seedDemo(); }
 render();
